@@ -8,6 +8,9 @@ using System.Threading.Tasks;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 
+// instanceCount is volatile and is also updated with Interlocked: safe, the warning does not apply
+#pragma warning disable CS0420
+
 namespace DotNet2Fox
 {
     /// <summary>
@@ -127,9 +130,8 @@ namespace DotNet2Fox
                 // If no objects are available, create a new one
                 if (fox == null)
                 {
-                    if (instanceCount < PoolSize)
+                    if (TryReserveSlot())
                     {
-                        instanceCount++;
                         Debug.WriteLine("GetObject() not found: " + key);
                         IFoxApp foxApp = CreateFoxAppObject();
                         fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName, RegFreeFoxCOMPath);
@@ -147,7 +149,8 @@ namespace DotNet2Fox
                             if (fox.GetKey() != key)
                             {
                                 Debug.WriteLine("Stealing pool slot from a different key: " + key);
-                                fox.RemoveFromPool();
+                                // The new object takes over the slot of the stolen one
+                                fox.ReleaseKeepingSlot();
                                 IFoxApp foxApp = CreateFoxAppObject();
                                 fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName, RegFreeFoxCOMPath);
                             }
@@ -175,7 +178,18 @@ namespace DotNet2Fox
             }
 
             fox.AutomaticGarbageCollection = AutomaticGarbageCollection;
-            fox.StartRequest(key);
+            try
+            {
+                fox.StartRequest(key);
+            }
+            catch
+            {
+                // If FoxCOM cannot be started, release the object and its slot.
+                // Otherwise the slot is lost and, once all of them are lost,
+                // GetObject() waits forever.
+                fox.RemoveFromPool();
+                throw;
+            }
             return fox;
         }
 
@@ -213,9 +227,8 @@ namespace DotNet2Fox
                 // If no objects are available, create a new one
                 if (fox == null)
                 {
-                    if (instanceCount < PoolSize)
+                    if (TryReserveSlot())
                     {
-                        instanceCount++;
                         Debug.WriteLine("GetObject() not found: " + key);
                         IFoxApp foxApp = CreateFoxAppObject();
                         fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName, RegFreeFoxCOMPath);
@@ -233,7 +246,8 @@ namespace DotNet2Fox
                             if (fox.GetKey() != key)
                             {
                                 Debug.WriteLine("Stealing pool slot from a different key: " + key);
-                                fox.RemoveFromPool();
+                                // The new object takes over the slot of the stolen one
+                                fox.ReleaseKeepingSlot();
                                 IFoxApp foxApp = CreateFoxAppObject();
                                 fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName, RegFreeFoxCOMPath);
                             }
@@ -262,7 +276,16 @@ namespace DotNet2Fox
             }
 
             fox.AutomaticGarbageCollection = AutomaticGarbageCollection;
-            await fox.StartRequestAsync(key);
+            try
+            {
+                await fox.StartRequestAsync(key);
+            }
+            catch
+            {
+                // Same as GetObject(): release the object and its slot
+                fox.RemoveFromPool();
+                throw;
+            }
             return fox;
         }
 
@@ -348,7 +371,7 @@ namespace DotNet2Fox
             finally
             {
                 // Reenable pool
-                instanceCount = 0;
+                Interlocked.Exchange(ref instanceCount, 0);
                 poolEnabled = true;
             }
         }
@@ -384,9 +407,18 @@ namespace DotNet2Fox
             {
                 tasks.Add(Task.Run(() =>
                 {
-                    instanceCount++;
+                    Interlocked.Increment(ref instanceCount);
                     IFoxApp foxApp = CreateFoxAppObject();
-                    var fox = Fox.Start(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName);
+                    var fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName);
+                    try
+                    {
+                        fox.StartRequest(key);
+                    }
+                    catch
+                    {
+                        fox.RemoveFromPool();  // releases its slot
+                        throw;
+                    }
                     fox.Dispose();  // adds object to pool
                 }));
             }
@@ -406,13 +438,63 @@ namespace DotNet2Fox
             {
                 tasks.Add(Task.Run(async () =>
                 {
-                    instanceCount++;
+                    Interlocked.Increment(ref instanceCount);
                     IFoxApp foxApp = CreateFoxAppObject();
-                    var fox = await Fox.StartAsync(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName);
+                    var fox = new Fox(key, foxApp, FoxTimeout, DebugMode, true, ErrorPropertyName);
+                    try
+                    {
+                        await fox.StartRequestAsync(key);
+                    }
+                    catch
+                    {
+                        fox.RemoveFromPool();  // releases its slot
+                        throw;
+                    }
                     fox.Dispose();  // adds object to pool
                 }));
             }
             await Task.WhenAll(tasks);
+        }
+
+        /// <summary>
+        /// Reserve an instance slot if one is available.
+        /// Check and increment are atomic, so concurrent requests cannot exceed PoolSize.
+        /// </summary>
+        /// <returns>True if a slot was reserved.</returns>
+        private static bool TryReserveSlot()
+        {
+            while (true)
+            {
+                int current = instanceCount;
+                if (current >= PoolSize)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref instanceCount, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Release an instance slot. Never goes below zero, because ClearPool() resets the count
+        /// while objects may still be in use.
+        /// </summary>
+        internal static void ReleaseSlot()
+        {
+            while (true)
+            {
+                int current = instanceCount;
+                if (current <= 0)
+                {
+                    return;
+                }
+                if (Interlocked.CompareExchange(ref instanceCount, current - 1, current) == current)
+                {
+                    return;
+                }
+            }
         }
 
         /// <summary>
