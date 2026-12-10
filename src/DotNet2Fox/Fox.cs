@@ -1277,6 +1277,21 @@ namespace DotNet2Fox
         /// </summary>
         public void RemoveFromPool()
         {
+            bool heldSlot = usingPool;
+            ReleaseKeepingSlot();
+            // Free its pool slot, so a new object can be created in its place
+            if (heldSlot)
+            {
+                FoxPool.ReleaseSlot();
+            }
+        }
+
+        /// <summary>
+        /// Dispose Fox object and don't return to pool, without freeing its pool slot.
+        /// Used by FoxPool when the slot is handed over to a new object.
+        /// </summary>
+        internal void ReleaseKeepingSlot()
+        {
             usingPool = false;
             Dispose();
         }
@@ -1473,7 +1488,7 @@ namespace DotNet2Fox
                         else
                         {
                             // Object not in pool so release it
-                            FoxPool.instanceCount--;
+                            FoxPool.ReleaseSlot();
                             foxTimer.Stop();
                             usingPool = false;
                             ReleaseFoxCOM("Not added to pool");
